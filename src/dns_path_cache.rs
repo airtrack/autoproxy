@@ -6,7 +6,7 @@ use std::{
 
 use dashmap::DashMap;
 
-use crate::{metrics, rule::RuleResult};
+use crate::rule::RuleResult;
 
 const MIN_TTL: Duration = Duration::from_secs(60);
 const MAX_TTL: Duration = Duration::from_secs(3600);
@@ -20,6 +20,12 @@ pub struct DnsPathCache {
 struct CachedPath {
     path: RuleResult,
     expires_at: Instant,
+}
+
+impl Default for DnsPathCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DnsPathCache {
@@ -41,7 +47,6 @@ impl DnsPathCache {
                 expires_at: Instant::now() + clamp_ttl(ttl),
             },
         );
-        metrics::dns_cache_entries(self.entries.len());
     }
 
     pub fn get(&self, ip: IpAddr) -> Option<RuleResult> {
@@ -52,14 +57,24 @@ impl DnsPathCache {
 
         drop(entry);
         self.entries.remove(&ip);
-        metrics::dns_cache_entries(self.entries.len());
         None
     }
 
     pub fn cleanup_expired(&self) {
         let now = Instant::now();
         self.entries.retain(|_, entry| now < entry.expires_at);
-        metrics::dns_cache_entries(self.entries.len());
+    }
+
+    pub fn clear(&self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 

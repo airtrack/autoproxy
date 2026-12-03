@@ -6,36 +6,118 @@ Auto choose proxy or not by rules.
 * TCP connections are automatically proxied or directly connected according to the rules.
 * UDP packets are sent directly to the destination address or via a proxy, based on matching rules for the destination address.
 * DNS server, according to the rules, directly resolves to the upstream DNS or goes through a proxy to resolve to the upstream DNS.
-* Optional hosts files can override DNS answers and force TCP domain connections to use a fixed IP directly.
+* Hosts entries can override DNS answers and force TCP domain connections to use a fixed IP directly.
 
 Usage
 -----
 
-```
-./autoproxy --config autoproxy.toml
-```
+For a new static-only config:
 
-Hosts override
---------------
-
-You can configure optional hosts files in `autoproxy.toml`:
-
-```toml
-hosts_ipv4 = "config/hosts4.txt"
-hosts_ipv6 = "config/hosts6.txt"
+```bash
+./autoproxy --config config/autoproxy.toml
 ```
 
-The format is the same as `/etc/hosts`, one IP and one domain per line:
+The first start creates an empty `data/autoproxy.db` (relative to the config
+file unless `admin.data_dir` is set). Dynamic rules, domain sets, hosts and
+MMDB references live in that database.
 
-```txt
-1.2.3.4 example.com
-2408::1 example.com
+Migrating a v1 config (`rules` / `domain_sets` / `hosts_ipv4` / `mmdb` in TOML
+or text files):
+
+```bash
+./autoproxy migrate --config config/autoproxy.toml
+./autoproxy check   --config config/autoproxy.toml
+./autoproxy --config config/autoproxy.toml
 ```
 
-When a domain matches a hosts entry:
+Backups:
 
-* DNS `A`/`AAAA` queries return the configured address directly.
-* TCP proxy connections use the configured IP directly and keep the original port.
+```bash
+./autoproxy backup --config config/autoproxy.toml
+./autoproxy backup --config config/autoproxy.toml --output backup.db
+```
+
+The backup command writes a consistent SQLite copy with `VACUUM INTO`. Copy the
+static `autoproxy.toml` and `data/mmdb/` alongside it for a complete backup. To
+restore, stop the service, replace `autoproxy.db` and the MMDB directory, then
+start it again.
+
+`migrate` writes `autoproxy.db`, copies MMDB files to `data/mmdb/`, and rewrites
+the TOML to static-only, keeping `autoproxy.toml.bak`. Do not run it against a
+live v1 config until you are ready to switch to the new binary.
+
+Static configuration
+--------------------
+
+The TOML file only contains settings that require a restart:
+
+* `listen`: local HTTP/SOCKS5 listeners.
+* `proxy` and `proxy_groups`: upstream HTTP/SOCKS5 groups.
+* `dns`: listener and upstream DNS servers.
+* `admin`: Admin API listener/data directory/CORS settings.
+* `otel`: optional OTLP/HTTP metrics.
+
+Dynamic configuration
+---------------------
+
+Rules, domain sets, hosts and MMDB references are stored in SQLite and are
+managed by the Admin API/Web UI. Text files are import/export and migration
+inputs, not runtime configuration.
+
+Admin API
+---------
+
+`[admin]` enables an HTTP API with no authentication; keep it on loopback or
+put it behind a trusted reverse proxy/firewall.
+
+```text
+GET  /healthz
+GET  /readyz
+GET  /api/v1/meta
+GET  /api/v1/status
+GET  /api/v1/static-config
+GET  /api/v1/state
+
+GET    /api/v1/rules
+POST   /api/v1/rules
+GET    /api/v1/rules/{id}
+PUT    /api/v1/rules/{id}
+DELETE /api/v1/rules/{id}
+POST   /api/v1/rules/reorder
+POST   /api/v1/decide
+
+GET    /api/v1/domain-sets
+POST   /api/v1/domain-sets
+GET    /api/v1/domain-sets/{name}
+PUT    /api/v1/domain-sets/{name}
+DELETE /api/v1/domain-sets/{name}
+GET    /api/v1/domain-sets/{name}/entries
+POST   /api/v1/domain-sets/{name}/entries
+DELETE /api/v1/domain-sets/{name}/entries/{domain}
+POST   /api/v1/domain-sets/{name}/import?mode=replace|append&strict=true|false
+GET    /api/v1/domain-sets/{name}/export
+
+GET    /api/v1/hosts
+PUT    /api/v1/hosts
+PUT    /api/v1/hosts/{domain}
+DELETE /api/v1/hosts/{domain}
+POST   /api/v1/hosts/import?mode=replace|append&strict=true|false
+GET    /api/v1/hosts/export
+
+GET    /api/v1/mmdb-sets
+POST   /api/v1/mmdb-sets/{name}/upload
+GET    /api/v1/mmdb-sets/{name}/download
+DELETE /api/v1/mmdb-sets/{name}
+```
+
+Rule, domain-set, hosts and MMDB writes use `ETag`/`X-Config-Revision` and
+accept `If-Match` for optimistic concurrency. Validation failures return `422`
+with field `errors`; a stale revision returns `412`. Text imports accept up to
+64 MB and default to `strict=true`, rejecting the whole import if any line is
+invalid. MMDB uploads use `application/octet-stream` and accept up to 256 MB.
+The OpenAPI document is available at `GET /api/v1/openapi.json` and in
+[`docs/openapi.json`](docs/openapi.json). Configure `cors_origins` when the Web
+page is served from another origin.
 
 Proxy groups
 ------------
@@ -51,46 +133,33 @@ http = "127.0.0.1:28080"
 socks5 = "127.0.0.1:21080"
 ```
 
-A rule without `group` uses the default group; `group` selects one of the
-named groups:
-
-```toml
-rules = [
-    { type = "DomainKeyword", keyword = "google", rule = "Proxy", group = "us" },
-    { type = "Direct", rule = "Proxy" },
-]
-```
-
-`group` is only valid with `rule = "Proxy"`; an unknown group fails at startup.
-The name `default` is reserved for the `proxy` section. Keep the
-`[proxy_groups.*]` table headers after every top-level key, because in TOML the
-keys that follow a table header belong to that table.
+Dynamic rules reference a group by name. A rule without `group` uses the
+default group; `group` is only valid with `rule = "Proxy"`. The name `default`
+is reserved for the `proxy` section. Keep `[proxy_groups.*]` table headers after
+every top-level key, because in TOML the keys that follow a table header belong
+to that table.
 
 HTTP and SOCKS5 TCP connections follow the rule's group. DNS queries and
 SOCKS5 UDP currently keep using the default group's SOCKS5 address.
 
-Domain rule files
------------------
+Domain sets, hosts and GeoIP
+----------------------------
 
-`DomainSuffixSet` uses a plain text file with one suffix per line. Empty lines are ignored, and lines starting with `#` are comments.
+* `DomainSuffixSet` rules reference a named domain set. Entries are plain
+  suffixes, one per line; empty lines and lines starting with `#` are ignored.
+* Hosts entries are `domain -> IPv4/IPv6` mappings and take precedence over
+  rules for DNS answers and TCP connections.
+* `GeoIp` rules reference a named MMDB set. Get `Country.mmdb` from
+  [P3TERX/GeoLite.mmdb](https://github.com/P3TERX/GeoLite.mmdb).
 
-```txt
-cn
-example.com
-# internal domains
-corp.local
-```
+These are imported from v1 text files by `autoproxy migrate` and are managed
+through the Admin API afterwards.
 
-Some well-known domains list:
+Some well-known domain lists:
 
 * Anti-AD domains: [anti-ad-domains.txt](https://github.com/privacy-protection-tools/anti-AD/blob/master/anti-ad-domains.txt)
 * CN domains: [cn-domains.txt](https://gist.github.com/aofei/aa9880b4fb6100448ee9576e3f215054)
-* Other domains(apple/google): get from [here](https://github.com/felixonmars/dnsmasq-china-list), some conversions are required
-
-GeoIP2 MMDB
------------
-
-You can get `Country.mmdb` from [here](https://github.com/P3TERX/GeoLite.mmdb).
+* Other domains (apple/google): [dnsmasq-china-list](https://github.com/felixonmars/dnsmasq-china-list), with some conversion required.
 
 Work with stunnel and gatewaysocks
 ----------------------------------

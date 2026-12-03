@@ -1,16 +1,23 @@
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use autoproxy::dns::run_dns_server;
-use autoproxy::dns_path_cache::DnsPathCache;
-use autoproxy::hosts::Hosts;
-use autoproxy::proxy::{run_http_proxy, run_socks5_proxy};
-use autoproxy::proxy_group::{ProxyGroup, ProxyGroups};
-use autoproxy::rule::{RulesConfig, load_rules};
-use autoproxy::telemetry::{OtelConfig, Telemetry};
-use clap::Parser;
+use anyhow::{Context, bail};
+use autoproxy::{
+    admin,
+    config::{ConfigFile, StaticConfig},
+    dns::run_dns_server,
+    migrate,
+    proxy::{run_http_proxy, run_socks5_proxy},
+    runtime::AppState,
+    store::Store,
+    telemetry::Telemetry,
+};
+use clap::{Parser, Subcommand};
 use futures::TryFutureExt;
 use log::info;
-use serde::Deserialize;
 use shadow_rs::shadow;
 
 shadow!(build);
@@ -21,71 +28,44 @@ struct Args {
     version: bool,
     #[arg(
         long,
+        global = true,
         value_name = "FILE",
-        required_unless_present = "version",
         help = "Path to the TOML config file"
     )]
     config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-#[derive(Deserialize)]
-struct Listen {
-    http: String,
-    socks5: String,
+#[derive(Subcommand)]
+enum Command {
+    /// Import the v1 TOML and text files into SQLite.
+    Migrate {
+        /// Replace an existing database.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate the static TOML and the SQLite database without starting.
+    Check,
+    /// Write a compact, consistent SQLite backup.
+    Backup {
+        /// Destination database file. Defaults to a timestamped file in CWD.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Proxy {
-    http: String,
-    socks5: String,
-}
-
-#[derive(Deserialize)]
-struct DnsConfig {
-    listen: String,
-    upstream_direct: String,
-    upstream_proxy: String,
-}
-
-#[cfg(target_os = "macos")]
-#[derive(serde::Deserialize)]
-struct MacOsLogging {
-    enable: bool,
-    subsystem: String,
-}
-
-#[derive(Deserialize)]
-struct Config {
-    listen: Listen,
-    proxy: Proxy,
-    #[serde(default)]
-    proxy_groups: HashMap<String, Proxy>,
-    dns: DnsConfig,
-    hosts_ipv4: Option<String>,
-    hosts_ipv6: Option<String>,
-
-    #[serde(default)]
-    otel: OtelConfig,
-
-    #[serde(flatten)]
-    rules: RulesConfig,
-
+fn init_log(config: &StaticConfig) {
     #[cfg(target_os = "macos")]
-    macos_logging: Option<MacOsLogging>,
-}
-
-fn init_log(_config: &Config) {
-    #[cfg(target_os = "macos")]
-    if let Some(ref macos_logging) = _config.macos_logging {
-        if macos_logging.enable {
-            oslog::OsLogger::new(&macos_logging.subsystem)
-                .level_filter(log::LevelFilter::Info)
-                .category_level_filter("", log::LevelFilter::Info)
-                .init()
-                .unwrap();
-            return;
-        }
+    if let Some(ref macos_logging) = config.macos_logging
+        && macos_logging.enable
+    {
+        oslog::OsLogger::new(&macos_logging.subsystem)
+            .level_filter(log::LevelFilter::Info)
+            .category_level_filter("", log::LevelFilter::Info)
+            .init()
+            .unwrap();
+        return;
     }
 
     env_logger::builder()
@@ -108,34 +88,6 @@ fn version() -> String {
     )
 }
 
-fn build_proxy_groups(
-    proxy: &Proxy,
-    proxy_groups: &HashMap<String, Proxy>,
-) -> anyhow::Result<ProxyGroups> {
-    let mut groups = Vec::with_capacity(proxy_groups.len() + 1);
-    groups.push(ProxyGroup {
-        name: "default".to_string(),
-        http: proxy.http.clone(),
-        socks5: proxy.socks5.clone(),
-    });
-
-    for (name, proxy) in proxy_groups {
-        if name == "default" {
-            return Err(anyhow::anyhow!(
-                "proxy group name 'default' is reserved for the `proxy` config"
-            ));
-        }
-
-        groups.push(ProxyGroup {
-            name: name.clone(),
-            http: proxy.http.clone(),
-            socks5: proxy.socks5.clone(),
-        });
-    }
-
-    ProxyGroups::new(groups, "default")
-}
-
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
@@ -144,50 +96,156 @@ async fn main() {
         return;
     }
 
-    let content = String::from_utf8(fs::read(args.config.unwrap()).unwrap()).unwrap();
-    let config: Config = toml::from_str(&content).unwrap();
+    let Some(config_path) = args.config else {
+        eprintln!("--config is required");
+        std::process::exit(2);
+    };
 
-    init_log(&config);
-    let _telemetry = Telemetry::init(&config.otel, &version()).unwrap();
-    let hosts = Hosts::load(config.hosts_ipv4.as_deref(), config.hosts_ipv6.as_deref()).unwrap();
-    let dns_path_cache = DnsPathCache::new();
-    let default_socks5 = config.proxy.socks5.clone();
-    let proxies = build_proxy_groups(&config.proxy, &config.proxy_groups)
-        .unwrap_or_else(|error| panic!("invalid proxy group config: {error:#}"));
-    for group in proxies.iter() {
+    match args.command {
+        Some(Command::Migrate { force }) => {
+            match migrate::run(&config_path, force) {
+                Ok(summary) => {
+                    println!(
+                        "migrated {} rules, {} domain sets ({} entries), {} hosts, {} MMDB sets",
+                        summary.rules,
+                        summary.domain_sets,
+                        summary.domain_entries,
+                        summary.hosts,
+                        summary.mmdb_sets
+                    );
+                    println!("database: {}", summary.db_path.display());
+                    println!("toml backup: {}", summary.backup_path.display());
+                }
+                Err(error) => {
+                    eprintln!("migration failed: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Some(Command::Check) => {
+            match migrate::check(&config_path) {
+                Ok(summary) => {
+                    println!(
+                        "config ok: revision {}, {} rules, {} domain sets, {} hosts, {} MMDB sets",
+                        summary.revision,
+                        summary.rules,
+                        summary.domain_sets,
+                        summary.hosts,
+                        summary.mmdb_sets
+                    );
+                }
+                Err(error) => {
+                    eprintln!("check failed: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Some(Command::Backup { output }) => {
+            match backup_config(&config_path, output) {
+                Ok(summary) => {
+                    println!("backup database: {}", summary.output.display());
+                    println!("static config: {}", summary.config.display());
+                    println!("MMDB directory: {}", summary.mmdb.display());
+                    println!(
+                        "copy the static config and MMDB directory together with the database"
+                    );
+                }
+                Err(error) => {
+                    eprintln!("backup failed: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        None => {}
+    }
+
+    if let Err(error) = run(config_path).await {
+        eprintln!("autoproxy: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+struct BackupSummary {
+    output: PathBuf,
+    config: PathBuf,
+    mmdb: PathBuf,
+}
+
+fn backup_config(config_path: &Path, output: Option<PathBuf>) -> anyhow::Result<BackupSummary> {
+    let config_file = ConfigFile::load(config_path)?;
+    let data_dir = config_file.data_dir();
+    let db_path = data_dir.join("autoproxy.db");
+    if !db_path.is_file() {
+        bail!(
+            "database {} not found; start the service or run `autoproxy migrate` first",
+            db_path.display()
+        );
+    }
+    let output = output.unwrap_or_else(|| {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        PathBuf::from(format!("autoproxy-backup-{millis}.db"))
+    });
+    let store =
+        Store::open(&db_path).with_context(|| format!("open database {}", db_path.display()))?;
+    store
+        .backup_to(&output)
+        .with_context(|| format!("backup to {}", output.display()))?;
+    Ok(BackupSummary {
+        output,
+        config: config_path.to_path_buf(),
+        mmdb: data_dir.join("mmdb"),
+    })
+}
+
+async fn run(config_path: PathBuf) -> anyhow::Result<()> {
+    let config_file = ConfigFile::load(&config_path)?;
+
+    if !config_file.legacy_keys.is_empty() {
+        bail!(
+            "{} still contains legacy dynamic keys: {}; run `autoproxy migrate` first",
+            config_file.path.display(),
+            config_file.legacy_keys.join(", ")
+        );
+    }
+
+    init_log(&config_file.config);
+
+    let data_dir = config_file.data_dir();
+    let db_path = data_dir.join("autoproxy.db");
+    let store =
+        Store::open(&db_path).with_context(|| format!("open database {}", db_path.display()))?;
+
+    let otel = config_file.config.otel.clone();
+    let listen_http = config_file.config.listen.http.clone();
+    let listen_socks5 = config_file.config.listen.socks5.clone();
+
+    let state = Arc::new(AppState::new(config_file.config, store, data_dir)?);
+
+    let _telemetry = Telemetry::init(&otel, &version())?;
+
+    for group in state.proxies.iter() {
         info!(
             "proxy group {}: http {}, socks5 {}",
             group.name, group.http, group.socks5
         );
     }
-    info!("default proxy group: {}", proxies.default_group().name);
-
-    let (rules, async_rules) = load_rules(config.rules, &proxies).unwrap();
-
-    let h = run_http_proxy(
-        &config.listen.http,
-        &proxies,
-        &async_rules,
-        &hosts,
-        &dns_path_cache,
-    )
-    .map_err(anyhow::Error::from);
-    let s = run_socks5_proxy(
-        &config.listen.socks5,
-        &proxies,
-        &async_rules,
-        &hosts,
-        &dns_path_cache,
-    )
-    .map_err(anyhow::Error::from);
-    let d = run_dns_server(
-        &config.dns.listen,
-        &config.dns.upstream_direct,
-        &config.dns.upstream_proxy,
-        &default_socks5,
-        &rules,
-        &hosts,
-        &dns_path_cache,
+    info!(
+        "default proxy group: {}",
+        state.proxies.default_group().name
     );
-    futures::try_join!(h, s, d).unwrap();
+    info!("dynamic config revision: {}", state.revision());
+
+    let http = run_http_proxy(&listen_http, state.clone()).map_err(anyhow::Error::from);
+    let socks5 = run_socks5_proxy(&listen_socks5, state.clone()).map_err(anyhow::Error::from);
+    let dns = run_dns_server(state.clone());
+    let admin = admin::run(state, version(), config_path);
+
+    futures::try_join!(http, socks5, dns, admin)?;
+    Ok(())
 }

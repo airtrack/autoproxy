@@ -22,7 +22,7 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::metrics::{describe_metrics, histogram_bounds};
 
@@ -38,14 +38,18 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// OpenTelemetry settings. The whole block is optional: without an endpoint
 /// the process exports nothing and starts no exporter machinery.
-#[derive(Debug, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct OtelConfig {
     /// OTLP/HTTP collector base URL, e.g. `http://127.0.0.1:4318`. Unset (or
     /// empty) disables metrics. When unset, `OTEL_EXPORTER_OTLP_ENDPOINT` is
     /// honored as a fallback so a collector can be smoke-tested without
     /// editing the config file.
-    #[serde(default, deserialize_with = "parse_otel_endpoint")]
+    #[serde(
+        default,
+        deserialize_with = "parse_otel_endpoint",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub endpoint: Option<String>,
     /// `http-proto` (default, the OTLP standard and what the crate defaults
     /// to) or `http-json`, which is inspectable with curl during bring-up.
@@ -61,10 +65,12 @@ pub struct OtelConfig {
     /// outbound IP, determined by a UDP route lookup to a public resolver.
     /// Set it when that route does not identify the device (a tunnel or a
     /// multi-homed host, for instance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
     /// How often the metric reader exports.
     pub export_interval_secs: u64,
     /// Extra OTLP request headers, for a collector that wants auth.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
 }
 
@@ -95,11 +101,18 @@ impl OtelConfig {
                 .filter(|value| !value.is_empty()),
         }
     }
+
+    /// Whether every field still has its default value. Used by the static
+    /// config serializer to omit an untouched `[otel]` block.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// Transport for the OTLP exporter. The default matches `opentelemetry-otlp`'s
 /// own default, so an untouched config uses the standard wire format.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum OtelProtocol {
     #[default]
     HttpProto,
@@ -372,5 +385,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("otel.protocol"), "{error}");
+
+        let error = toml::from_str::<Wrapper>("otel = { endpiont = \"http://127.0.0.1:4318\" }")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field"), "{error}");
     }
 }

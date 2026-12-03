@@ -1,6 +1,6 @@
 [package]
 name = "autoproxy"
-version = "0.2.2"
+version = "0.3.0"
 authors = ["airtrack <airtrack.sk@gmail.com>"]
 edition = "2024"
 build = "build.rs"
@@ -24,6 +24,14 @@ hickory-proto = "0.24"
 hickory-resolver = "0.24"
 anyhow = "1.0"
 dashmap = "5.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "limit", "timeout"] }
+serde_json = "1.0"
+arc-swap = "1.7"
+sha2 = "0.10"
+jiff = "0.2"
+toml_edit = "0.22"
 clap = { version = "4.5.60", features = ["derive"] }
 metrics = "0.24"
 metrics-exporter-otel = "0.3"
@@ -35,6 +43,10 @@ opentelemetry-otlp = { version = "0.31", default-features = false, features = [
     "metrics",
 ] }
 shadow-rs = { version = "2.0.0", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
 shadow-rs = "2.0.0"

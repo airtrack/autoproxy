@@ -1,8 +1,6 @@
-use anyhow::anyhow;
 use std::{
-    collections::HashMap,
-    fs::read_to_string,
-    io::{Error, ErrorKind, Result},
+    fmt,
+    io::{Error, Result},
     net::SocketAddr,
     sync::Arc,
 };
@@ -10,12 +8,11 @@ use std::{
 use aho_corasick::AhoCorasick;
 use async_trait::async_trait;
 use ipnet::IpNet;
-use log::info;
 use maxminddb::{Reader, geoip2};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net;
 
-use crate::proxy_group::{ProxyGroupId, ProxyGroups};
+use crate::proxy_group::ProxyGroupId;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RuleResult {
@@ -27,7 +24,7 @@ pub enum RuleResult {
 
 /// The action of a rule as written in the config. [`RuleResult`] is the same
 /// action with the proxy group name already resolved to a [`ProxyGroupId`].
-#[derive(Debug, Copy, Clone, Deserialize)]
+#[derive(Debug, Copy, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub enum RuleAction {
     Proxy,
     Direct,
@@ -35,10 +32,55 @@ pub enum RuleAction {
     NotFound,
 }
 
-pub trait Rule {
+/// Stable identifier for one rule record in the SQLite store.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RuleId(String);
+
+impl RuleId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone)]
+pub struct RuleEntry {
+    pub id: RuleId,
+    pub rule_type: &'static str,
+    pub position: i64,
+    pub rule: Arc<dyn Rule>,
+}
+
+#[derive(Clone)]
+pub struct AsyncRuleEntry {
+    pub id: RuleId,
+    pub rule_type: &'static str,
+    pub position: i64,
+    pub rule: Arc<dyn AsyncRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleTrace {
+    pub rule_id: RuleId,
+    pub rule_type: &'static str,
+    pub position: i64,
+    pub result: RuleResult,
+}
+
+pub trait Rule: Send + Sync {
     fn find_proxy_rule(&self, host: &str) -> RuleResult;
 }
 
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait AsyncRule: Sync + Send {
     async fn find_proxy_rule(&self, host: &str) -> RuleResult;
@@ -137,15 +179,6 @@ impl AsyncRule for DomainKeywordRule {
     }
 }
 
-pub fn load_ac_from_file(file: &str) -> anyhow::Result<Arc<AhoCorasick>> {
-    let content = read_to_string(file)?;
-    let lines = content.lines().filter(|line| !line.starts_with('#'));
-    let ac = AhoCorasick::builder()
-        .ascii_case_insensitive(true)
-        .build(lines)?;
-    Ok(Arc::new(ac))
-}
-
 pub struct DomainSuffixSetRule {
     ac: Arc<AhoCorasick>,
     rule: RuleResult,
@@ -157,8 +190,7 @@ impl DomainSuffixSetRule {
     }
 
     fn apply_proxy_rule(&self, host: &str) -> RuleResult {
-        let parts: Vec<&str> = host.split(':').collect();
-        let domain = parts[0];
+        let domain = host.split(':').next().unwrap_or("").trim_end_matches('.');
         for mat in self.ac.find_overlapping_iter(domain) {
             if mat.end() == domain.len() {
                 let index = mat.start();
@@ -209,7 +241,7 @@ impl GeoIpRule {
             let country = self
                 .mmdb
                 .lookup::<geoip2::Country>(addr.ip())
-                .map_err(|_| Error::new(ErrorKind::Other, "mmdb lookup error"))?;
+                .map_err(|_| Error::other("mmdb lookup error"))?;
             let in_country = country
                 .country
                 .map(|c| c.iso_code.map(|code| code == self.country).unwrap_or(false))
@@ -234,45 +266,109 @@ impl AsyncRule for GeoIpRule {
 
 #[derive(Clone)]
 pub struct AutoRules {
-    rules: Arc<Vec<Arc<dyn Rule>>>,
+    entries: Arc<Vec<RuleEntry>>,
 }
 
 impl AutoRules {
-    fn new(rules: Arc<Vec<Arc<dyn Rule>>>) -> Self {
-        Self { rules }
+    pub(crate) fn new(entries: Vec<RuleEntry>) -> Self {
+        Self {
+            entries: Arc::new(entries),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn apply_proxy_rules(&self, host: &str) -> RuleResult {
-        for rule in self.rules.iter() {
-            match rule.find_proxy_rule(host) {
+        for entry in self.entries.iter() {
+            match entry.rule.find_proxy_rule(host) {
                 RuleResult::NotFound => {}
-                r => return r,
+                result => return result,
             }
         }
 
         RuleResult::Direct
+    }
+
+    pub fn explain(&self, host: &str) -> (RuleResult, Vec<RuleTrace>) {
+        let mut trace = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.iter() {
+            let result = entry.rule.find_proxy_rule(host);
+            trace.push(RuleTrace {
+                rule_id: entry.id.clone(),
+                rule_type: entry.rule_type,
+                position: entry.position,
+                result,
+            });
+            if result != RuleResult::NotFound {
+                return (result, trace);
+            }
+        }
+
+        (RuleResult::Direct, trace)
     }
 }
 
 #[derive(Clone)]
 pub struct AsyncAutoRules {
-    rules: Arc<Vec<Arc<dyn AsyncRule>>>,
+    entries: Arc<Vec<AsyncRuleEntry>>,
 }
 
 impl AsyncAutoRules {
-    fn new(rules: Arc<Vec<Arc<dyn AsyncRule>>>) -> Self {
-        Self { rules }
+    pub(crate) fn new(entries: Vec<AsyncRuleEntry>) -> Self {
+        Self {
+            entries: Arc::new(entries),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub async fn apply_proxy_rules(&self, host: &str) -> RuleResult {
-        for rule in self.rules.iter() {
-            match rule.find_proxy_rule(host).await {
+        for entry in self.entries.iter() {
+            match entry.rule.find_proxy_rule(host).await {
                 RuleResult::NotFound => {}
-                r => return r,
+                result => return result,
             }
         }
 
         RuleResult::Direct
+    }
+
+    pub async fn explain(&self, host: &str) -> (RuleResult, Vec<RuleTrace>) {
+        let mut trace = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.iter() {
+            let result = entry.rule.find_proxy_rule(host).await;
+            trace.push(RuleTrace {
+                rule_id: entry.id.clone(),
+                rule_type: entry.rule_type,
+                position: entry.position,
+                result,
+            });
+            if result != RuleResult::NotFound {
+                return (result, trace);
+            }
+        }
+
+        (RuleResult::Direct, trace)
     }
 }
 
@@ -312,6 +408,54 @@ pub enum RuleConfig {
     },
 }
 
+/// Rule stored in SQLite. Compared to the legacy [`RuleConfig`], domain sets
+/// and MMDBs are always referenced by name; there are no `file` paths or
+/// global MMDB fallback in the dynamic schema.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum DynamicRuleConfig {
+    Direct {
+        rule: RuleAction,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    IpNet {
+        ipnet: String,
+        rule: RuleAction,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    DomainKeyword {
+        keyword: String,
+        rule: RuleAction,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    DomainSuffixSet {
+        set: String,
+        rule: RuleAction,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    GeoIp {
+        mmdb: String,
+        country: String,
+        rule: RuleAction,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+}
+
 #[derive(Deserialize)]
 pub struct DomainSetConfig {
     pub name: String,
@@ -322,154 +466,4 @@ pub struct DomainSetConfig {
 pub struct MmdbSetConfig {
     pub name: String,
     pub file: String,
-}
-
-#[derive(Deserialize)]
-pub struct RulesConfig {
-    #[serde(default)]
-    pub domain_sets: Vec<DomainSetConfig>,
-    #[serde(default)]
-    pub mmdb_sets: Vec<MmdbSetConfig>,
-    pub mmdb: Option<String>,
-    pub rules: Vec<RuleConfig>,
-}
-
-fn resolve_rule(
-    action: RuleAction,
-    group: Option<&str>,
-    proxies: &ProxyGroups,
-) -> anyhow::Result<RuleResult> {
-    match action {
-        RuleAction::Proxy => Ok(RuleResult::Proxy(proxies.resolve(group)?)),
-        RuleAction::Direct | RuleAction::Block | RuleAction::NotFound => {
-            if let Some(group) = group {
-                return Err(anyhow!(
-                    "proxy group '{group}' is only valid with rule = \"Proxy\""
-                ));
-            }
-
-            Ok(match action {
-                RuleAction::Direct => RuleResult::Direct,
-                RuleAction::Block => RuleResult::Block,
-                RuleAction::NotFound => RuleResult::NotFound,
-                RuleAction::Proxy => unreachable!(),
-            })
-        }
-    }
-}
-
-pub fn load_rules(
-    config: RulesConfig,
-    proxies: &ProxyGroups,
-) -> anyhow::Result<(AutoRules, AsyncAutoRules)> {
-    let mut rules = Vec::<Arc<dyn Rule>>::new();
-    let mut async_rules = Vec::<Arc<dyn AsyncRule>>::new();
-    let mut ac_cache = HashMap::<String, Arc<AhoCorasick>>::new();
-    let mut mmdb_cache = HashMap::<String, Arc<Reader<Vec<u8>>>>::new();
-
-    for ds in config.domain_sets {
-        info!("DomainSet {}: {}", ds.name, ds.file);
-        let ac = load_ac_from_file(&ds.file)?;
-        ac_cache.insert(ds.name, ac);
-    }
-
-    for ms in config.mmdb_sets {
-        info!("MMDB {}: {}", ms.name, ms.file);
-        let reader = Reader::open_readfile(&ms.file)?;
-        mmdb_cache.insert(ms.name, Arc::new(reader));
-    }
-
-    let default_mmdb = if let Some(ref path) = config.mmdb {
-        let reader = Reader::open_readfile(path)?;
-        Some(Arc::new(reader))
-    } else {
-        None
-    };
-
-    for rule in config.rules {
-        match rule {
-            RuleConfig::Direct { rule, group } => {
-                let result = resolve_rule(rule, group.as_deref(), proxies)?;
-                info!("DirectRule {rule:?} group={group:?}");
-                let direct = Arc::new(DirectRule::new(result));
-                rules.push(direct.clone());
-                async_rules.push(direct);
-            }
-            RuleConfig::IpNet { ipnet, rule, group } => {
-                let result = resolve_rule(rule, group.as_deref(), proxies)?;
-                info!("IpNetRule {ipnet} {rule:?} group={group:?}");
-                let ip_net = IpNetRule::new(&ipnet, result)?;
-                let net = Arc::new(ip_net);
-                rules.push(net.clone());
-                async_rules.push(net);
-            }
-            RuleConfig::DomainKeyword {
-                keyword,
-                rule,
-                group,
-            } => {
-                let result = resolve_rule(rule, group.as_deref(), proxies)?;
-                info!("DomainKeyword {keyword} {rule:?} group={group:?}");
-                let keyword = Arc::new(DomainKeywordRule::new(keyword, result));
-                rules.push(keyword.clone());
-                async_rules.push(keyword);
-            }
-            RuleConfig::DomainSuffixSet {
-                name,
-                file,
-                rule,
-                group,
-            } => {
-                let result = resolve_rule(rule, group.as_deref(), proxies)?;
-                let ac = if let Some(ref name) = name {
-                    info!("DomainSuffixSet name: {name} {rule:?} group={group:?}");
-                    ac_cache.get(name).cloned().ok_or_else(|| {
-                        anyhow!("Domain set '{name}' not found in domain_sets config")
-                    })?
-                } else if let Some(ref file) = file {
-                    info!("DomainSuffixSet file: {file} {rule:?} group={group:?}");
-                    load_ac_from_file(file)?
-                } else {
-                    return Err(anyhow!(
-                        "Either 'name' or 'file' must be provided for DomainSuffixSet rule"
-                    ));
-                };
-
-                let suffix_set = DomainSuffixSetRule::new(ac, result);
-                let set = Arc::new(suffix_set);
-                rules.push(set.clone());
-                async_rules.push(set);
-            }
-            RuleConfig::GeoIp {
-                name,
-                country,
-                rule,
-                group,
-            } => {
-                let result = resolve_rule(rule, group.as_deref(), proxies)?;
-                let mmdb = if let Some(ref name) = name {
-                    info!("GeoIp name: {name} {country} {rule:?} group={group:?}");
-                    mmdb_cache
-                        .get(name)
-                        .cloned()
-                        .ok_or_else(|| anyhow!("MMDB set '{name}' not found in mmdb_sets config"))?
-                } else {
-                    info!("GeoIp {country} {rule:?} group={group:?}");
-                    default_mmdb.as_ref().cloned().ok_or_else(|| {
-                        anyhow!(
-                            "Global mmdb is not configured and no name is provided for GeoIp rule"
-                        )
-                    })?
-                };
-
-                let geoip = GeoIpRule::new(mmdb, country, result);
-                async_rules.push(Arc::new(geoip));
-            }
-        }
-    }
-
-    let rules = AutoRules::new(Arc::new(rules));
-    let async_rules = AsyncAutoRules::new(Arc::new(async_rules));
-
-    Ok((rules, async_rules))
 }

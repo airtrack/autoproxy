@@ -1,9 +1,14 @@
+pub mod admin;
+pub mod config;
 pub mod dns;
 pub mod dns_path_cache;
 pub mod hosts;
 pub mod metrics;
+pub mod migrate;
 pub mod protocol;
 pub mod proxy;
 pub mod proxy_group;
 pub mod rule;
+pub mod runtime;
+pub mod store;
 pub mod telemetry;

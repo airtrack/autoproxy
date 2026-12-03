@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -12,9 +13,9 @@ use tokio::net::UdpSocket;
 
 use crate::{
     dns_path_cache::DnsPathCache,
-    hosts::Hosts,
     metrics::{self, Path, QueryType},
-    rule::{AutoRules, RuleResult},
+    rule::RuleResult,
+    runtime::AppState,
 };
 
 const DNS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -30,6 +31,7 @@ struct InFlight {
     client_id: u16,
     client_addr: SocketAddr,
     path: RuleResult,
+    cache: DnsPathCache,
     created_at: Instant,
 }
 
@@ -99,12 +101,10 @@ impl Socks5Socket {
 
 /// Handles DNS protocol logic.
 struct DnsHandler {
+    state: Arc<AppState>,
     socket: UdpSocket,
     upstream_direct: SocketAddr,
     upstream_proxy: SocketAddr,
-    rules: AutoRules,
-    hosts: Hosts,
-    dns_path_cache: DnsPathCache,
     direct_socket: UdpSocket,
     socks5_socket: Socks5Socket,
     in_flight_requests: HashMap<UpstreamId, InFlight>,
@@ -129,9 +129,7 @@ impl DnsHandler {
         upstream_direct: &str,
         upstream_proxy: &str,
         socks5: &str,
-        rules: &AutoRules,
-        hosts: &Hosts,
-        dns_path_cache: &DnsPathCache,
+        state: Arc<AppState>,
     ) -> anyhow::Result<Self> {
         let socket = UdpSocket::bind(listen).await?;
         let upstream_direct = if upstream_direct == "system" {
@@ -142,15 +140,17 @@ impl DnsHandler {
             upstream_direct.parse()?
         };
         let upstream_proxy = upstream_proxy.parse::<SocketAddr>()?;
-        let direct_socket = UdpSocket::bind("0.0.0.0:0").await?;
+        let direct_bind = match upstream_direct {
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
+        };
+        let direct_socket = UdpSocket::bind(direct_bind).await?;
 
         Ok(Self {
+            state,
             socket,
             upstream_direct,
             upstream_proxy,
-            rules: rules.clone(),
-            hosts: hosts.clone(),
-            dns_path_cache: dns_path_cache.clone(),
             direct_socket,
             socks5_socket: Socks5Socket::new(socks5.to_string()),
             in_flight_requests: HashMap::new(),
@@ -179,7 +179,7 @@ impl DnsHandler {
                     }).ok();
                 }
                 res = self.socks5_socket.recv(&mut socks5_buf) => {
-                    if let Ok(_) = res {
+                    if res.is_ok() {
                         self.handle_upstream_response(socks5_buf.as_ref()).await.inspect_err(|error| {
                             error!("Proxy response handling error: {error}");
                         }).ok();
@@ -191,7 +191,8 @@ impl DnsHandler {
                         now.duration_since(in_flight.created_at) < DNS_REQUEST_TIMEOUT
                     });
                     metrics::dns_in_flight(self.in_flight_requests.len());
-                    self.dns_path_cache.cleanup_expired();
+                    self.state.load().cache.cleanup_expired();
+                    self.state.record_dns_cache_metrics();
                 }
             }
         }
@@ -220,45 +221,48 @@ impl DnsHandler {
         }
 
         let query_type = QueryType::of(question.query_type());
+        let runtime = self.state.load();
+        let hosts = &runtime.hosts;
+        let rules = &runtime.rules;
 
         match question.query_type() {
             RecordType::A => {
-                if let Some(ip) = self.hosts.lookup_ipv4(&domain) {
+                if let Some(ip) = hosts.lookup_ipv4(&domain) {
                     info!("hosts dns A {} -> {}", domain, ip);
-                    metrics::dns_query(query_type, Path::Hosts);
+                    self.record_query(query_type, Path::Hosts);
                     return self
                         .reply_static_ip(&message, question, IpAddr::V4(ip), src)
                         .await;
                 }
-                if self.hosts.has_domain(&domain) {
+                if hosts.has_domain(&domain) {
                     info!("hosts dns A {} -> empty", domain);
-                    metrics::dns_query(query_type, Path::Hosts);
+                    self.record_query(query_type, Path::Hosts);
                     return self.reply_empty(&message, src).await;
                 }
             }
             RecordType::AAAA => {
-                if let Some(ip) = self.hosts.lookup_ipv6(&domain) {
+                if let Some(ip) = hosts.lookup_ipv6(&domain) {
                     info!("hosts dns AAAA {} -> {}", domain, ip);
-                    metrics::dns_query(query_type, Path::Hosts);
+                    self.record_query(query_type, Path::Hosts);
                     return self
                         .reply_static_ip(&message, question, IpAddr::V6(ip), src)
                         .await;
                 }
-                if self.hosts.has_domain(&domain) {
+                if hosts.has_domain(&domain) {
                     info!("hosts dns AAAA {} -> empty", domain);
-                    metrics::dns_query(query_type, Path::Hosts);
+                    self.record_query(query_type, Path::Hosts);
                     return self.reply_empty(&message, src).await;
                 }
             }
             _ => {}
         }
 
-        let rule_result = self.rules.apply_proxy_rules(&domain);
+        let rule_result = rules.apply_proxy_rules(&domain);
 
         match rule_result {
             RuleResult::Block => {
                 info!("{domain} blocked");
-                metrics::dns_query(query_type, Path::Block);
+                self.record_query(query_type, Path::Block);
                 return Ok(());
             }
             RuleResult::Proxy(_) => {
@@ -284,11 +288,12 @@ impl DnsHandler {
                 client_addr: src,
                 client_id: message.id(),
                 path: rule_result,
+                cache: runtime.cache.clone(),
                 created_at: Instant::now(),
             },
         );
         metrics::dns_in_flight(self.in_flight_requests.len());
-        metrics::dns_query(query_type, Path::of(rule_result));
+        self.record_query(query_type, Path::of(rule_result));
 
         let mut upstream_message = message;
         let upstream_data = upstream_message
@@ -304,11 +309,10 @@ impl DnsHandler {
                 self.socks5_socket
                     .send(&upstream_data, self.upstream_proxy)
                     .await
-                    .map_err(|error| {
+                    .inspect_err(|_| {
                         self.in_flight_requests.remove(&upstream_id);
                         metrics::dns_in_flight(self.in_flight_requests.len());
                         metrics::dns_upstream_error(Path::Proxy);
-                        error
                     })?;
             }
             _ => {
@@ -336,7 +340,8 @@ impl DnsHandler {
                 in_flight.created_at.elapsed().as_secs_f64(),
             );
             metrics::dns_in_flight(self.in_flight_requests.len());
-            self.cache_response_ips(&message, in_flight.path);
+            self.cache_response_ips(&message, in_flight.path, &in_flight.cache);
+            self.state.record_dns_cache_metrics();
             let mut response = message;
             let response_data = response
                 .set_id(in_flight.client_id)
@@ -351,17 +356,16 @@ impl DnsHandler {
         Ok(())
     }
 
-    fn cache_response_ips(&self, message: &Message, path: RuleResult) {
+    fn record_query(&self, query_type: QueryType, path: Path) {
+        self.state.traffic.inc_dns_queries();
+        metrics::dns_query(query_type, path);
+    }
+
+    fn cache_response_ips(&self, message: &Message, path: RuleResult, cache: &DnsPathCache) {
         for answer in message.answers() {
             match answer.data() {
-                Some(RData::A(ip)) => {
-                    self.dns_path_cache
-                        .insert(IpAddr::V4((*ip).into()), path, answer.ttl())
-                }
-                Some(RData::AAAA(ip)) => {
-                    self.dns_path_cache
-                        .insert(IpAddr::V6((*ip).into()), path, answer.ttl())
-                }
+                Some(RData::A(ip)) => cache.insert(IpAddr::V4((*ip).into()), path, answer.ttl()),
+                Some(RData::AAAA(ip)) => cache.insert(IpAddr::V6((*ip).into()), path, answer.ttl()),
                 _ => {}
             }
         }
@@ -411,25 +415,13 @@ impl DnsHandler {
     }
 }
 
-pub async fn run_dns_server(
-    listen: &str,
-    upstream_direct: &str,
-    upstream_proxy: &str,
-    socks5: &str,
-    rules: &AutoRules,
-    hosts: &Hosts,
-    dns_path_cache: &DnsPathCache,
-) -> anyhow::Result<()> {
-    let handler = DnsHandler::new(
-        listen,
-        upstream_direct,
-        upstream_proxy,
-        socks5,
-        rules,
-        hosts,
-        dns_path_cache,
-    )
-    .await?;
+pub async fn run_dns_server(state: Arc<AppState>) -> anyhow::Result<()> {
+    let listen = state.static_config.dns.listen.clone();
+    let upstream_direct = state.static_config.dns.upstream_direct.clone();
+    let upstream_proxy = state.static_config.dns.upstream_proxy.clone();
+    let socks5 = state.proxies.default_group().socks5.clone();
+    let handler =
+        DnsHandler::new(&listen, &upstream_direct, &upstream_proxy, &socks5, state).await?;
     info!("DNS server listening on {}", listen);
     handler.run().await
 }
