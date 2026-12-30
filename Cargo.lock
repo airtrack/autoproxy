@@ -798,7 +798,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 [[package]]
 name = "httpproxy"
 version = "0.1.1"
-source = "git+https://github.com/airtrack/sproxy.git?tag=0.2.0#d861e0e9e87002d0980dd7fd17e967c74d394ac7"
+source = "git+https://github.com/airtrack/sproxy.git?tag=0.3.0#d6d31855c08fbddead2c82c82fb46caeade5594e"
 dependencies = [
  "httparse",
  "log",
@@ -1862,7 +1862,7 @@ dependencies = [
 [[package]]
 name = "socks5"
 version = "0.2.0"
-source = "git+https://github.com/airtrack/sproxy.git?tag=0.2.0#d861e0e9e87002d0980dd7fd17e967c74d394ac7"
+source = "git+https://github.com/airtrack/sproxy.git?tag=0.3.0#d6d31855c08fbddead2c82c82fb46caeade5594e"
 dependencies = [
  "tokio",
 ]
